@@ -2,34 +2,32 @@ from Dhan_Tradehull_V2 import Tradehull
 from dataclasses import dataclass
 import time, datetime, logging, warnings, os, xlwings as xw
 
-# --- STRATEGY SELECTION ---
-DIRECT_BIAS = "trend_following"  # "trend_following" | "mean_reversal"
-
 dhan = Tradehull('1100478465', xw.Book('C:/A4/dhan_at.xlsx').sheets[0]['A3'].value)
-
-LOGPATH = r"C:A3dhan_log.log"; os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
+LOGPATH = r"C:\A3\dhan_log.log"; os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
 logging.basicConfig(filename=LOGPATH, level=logging.INFO, format='%(message)s', force=True)
 warnings.filterwarnings('ignore')
+
+# --- STRATEGY SELECTION ---
+DIRECT_BIAS = "trend_following"  # "trend_following" | "mean_reversal"
+STOPLS_PCT, TRIGER_PCT, TRAILL_PCT = 0.011, 0.01, 0.005
+TRADE_SIZE = 1000
+TIME_FRAME, TICKS_SIZE, EXCHANGE = 'DAY', 0.10, 'NSE'
+WATCH_LIST = ["HINDPETRO", "HINDZINC", "IGL", "IREDA", "IRFC", "JSWENERGY", "JSWINFRA", "KPITTECH", "LTF", "MAXHEALTH", "MOTHERSON"]
 
 # --- CONFIGURATION BASED ON STRATEGY ---
 if DIRECT_BIAS == "trend_following":
     START_TIME, STOPP_TIME = datetime.time(9, 35), datetime.time(14, 59)
-    STOPLS_PCT, TRIGER_PCT, TRAILL_PCT = 0.011, 0.01, 0.005
-    TIME_FRAME, TICKS_SIZE, EXCHANGE = 'DAY', 0.10, 'NSE'
-    QTY_FACTOR, TRADE_SIZE = [10, 5, 2, 1], 1000
+    QTY_FACTOR = [10, 5, 2, 1]
     BUY_FACTOR = {1: 1.001, 2: 1.03, 3: 1.055, 4: 1.115}
     SEL_FACTOR = {1: 0.999, 2: 0.97, 3: 0.945, 4: 0.885}
     WATCH_LIST = ["DELHIVERY", "ETERNAL", "FACT"]
-    LOG_PREFIX = "pld"
+
 elif DIRECT_BIAS == "mean_reversal":
     START_TIME, STOPP_TIME = datetime.time(9, 15), datetime.time(23, 59)
-    STOPLS_PCT, TRIGER_PCT, TRAILL_PCT = 0.011, 0.01, 0.005
-    TIME_FRAME, TICKS_SIZE, EXCHANGE = 'DAY', 0.10, 'NSE'
-    QTY_FACTOR, TRADE_SIZE = [1, 2, 5, 10], 500
+    QTY_FACTOR = [1, 2, 5, 10]
+    TRADE_SIZE = 500
     SEL_FACTOR = {1: 0.999, 2: 1.03, 3: 1.055, 4: 1.115}
     BUY_FACTOR = {1: 1.001, 2: 0.97, 3: 0.945, 4: 0.885}
-    WATCH_LIST = ["HINDPETRO", "HINDZINC", "IGL", "IREDA", "IRFC", "JSWENERGY", "JSWINFRA", "KPITTECH", "LTF", "MAXHEALTH", "MOTHERSON"]
-    LOG_PREFIX = "plr"
 
 entry_level = {}
 live_trades = {symbol: [] for symbol in WATCH_LIST}
@@ -51,7 +49,7 @@ class Order:
     trail_start: bool = False
 
 def log_event(msg):
-    print(log := f"\n{LOG_PREFIX}___{(ts := datetime.datetime.now()):%Y_%m_%d__%H:%M:%S}  |  {msg}")
+    print(log := f"\npl___{(ts := datetime.datetime.now()):%Y_%m_%d__%H:%M:%S}  |  {msg}")
     logging.info(log)
 
 def ticker(price):
