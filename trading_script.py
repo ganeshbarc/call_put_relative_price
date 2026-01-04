@@ -3,13 +3,9 @@ from dataclasses import dataclass
 from typing import Callable
 from Dhan_Tradehull_V2 import Tradehull
 
-dhan    = Tradehull('1100478465', xw.Book('C:/A4/dhan_at.xlsx').sheets[0]['A3'].value)
-LOGPATH = r"C:\A3\dhan_log.log"
-os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
-logging.basicConfig(filename=LOGPATH, level=logging.INFO, format='%(message)s', force=True)
-warnings.filterwarnings('ignore')
-
 CONF = {
+    'DHAN_AT_PATH': 'C:/A4/dhan_at.xlsx',
+    'LOG_PATH': r"C:\A3\dhan_log.log",
     'SETUP_TIME': datetime.time(9,35),       ##  datetime.datetime.now().time(),        datetime.time(9,35),
     'STOPS_TIME': datetime.time(14,59),
     'SQOFF_TIME': datetime.time(23,15),
@@ -22,6 +18,12 @@ CONF = {
         3: {'PRICE': 0.30,  'QTY': 5,   'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
         4: {'PRICE': 0.165, 'QTY': 25,  'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
         5: {'PRICE': 0.11,  'QTY': 125, 'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12}}}
+
+dhan    = Tradehull('1100478465', xw.Book(CONF['DHAN_AT_PATH']).sheets[0]['A3'].value)
+LOGPATH = CONF['LOG_PATH']
+os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
+logging.basicConfig(filename=LOGPATH, level=logging.INFO, format='%(message)s', force=True)
+warnings.filterwarnings('ignore')
 
 CONF.update({
     'EXCHANGE': 'BFO' if CONF['UNDERLYING'] == 'SENSEX' else 'NFO',
@@ -130,17 +132,28 @@ def set_level(symbol, ltp):
 
 def entry_order(symbol, qty, price):
     oid = api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, price, 0, 'LIMIT', 'BUY', 'MIS')
-    if not oid: return None
-
-    status = api(dhan.get_order_status, oid)
-    if status != 'TRADED':
-        try: api(dhan.cancel_order, oid)
-        except Exception: pass
+    if not oid:
+        log(f"ENTRY_ORDER_FAILED | {symbol} | Price {price} | No OID")
         return None
-    return oid
+
+    for _ in range(5):  # 5 attempts, ~2.5s sleep total
+        status = api(dhan.get_order_status, oid)
+        if status == 'TRADED':
+            return oid
+        if status in ['CANCELLED', 'REJECTED', 'EXPIRED']:
+            log(f"ENTRY_ORDER_FAILED | {symbol} | OID {oid} | Status {status}")
+            return None
+        time.sleep(0.5)
+
+    try:
+        api(dhan.cancel_order, oid)
+        log(f"ENTRY_ORDER_TIMEOUT | {symbol} | OID {oid} | Cancelled")
+    except Exception as e:
+        log(f"ENTRY_ORDER_CANCEL_FAILED | {symbol} | OID {oid} | {e}")
+    return None
 
 def stop_order(symbol, qty, sl):
-    return api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, tick(sl * 0.91), sl, 'STOPLIMIT', 'SELL', 'MIS')
+    return api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, 0, sl, 'STOPMARKET', 'SELL', 'MIS')
 
 def stop_trailing(symbol, ltp):
     for order in live_trades[symbol][:]:
@@ -148,13 +161,18 @@ def stop_trailing(symbol, ltp):
 
         if not order.trail_start and ltp >= order.tgt_price:
             order.trail_start = True
+            log(f"TRAIL_ACTIVATED | {symbol} | L{order.level}")
 
         if order.trail_start:
             new_sl = tick(ltp * (1 - order.trail_pct))
             if new_sl > order.sl_price:
-                api(dhan.cancel_order, order.sl_id)
-                order.sl_price = new_sl
-                order.sl_id = stop_order(symbol, order.qty, new_sl)
+                new_sl_id = api(dhan.modify_order, order.sl_id, order.qty, 0, new_sl)
+                if new_sl_id:
+                    log(f"SL_MODIFIED | {symbol} | L{order.level} | {order.sl_price} -> {new_sl} | ID {order.sl_id} -> {new_sl_id}")
+                    order.sl_price = new_sl
+                    order.sl_id = new_sl_id
+                else:
+                    log(f"SL_MODIFY_FAILED | {symbol} | L{order.level} | ID: {order.sl_id}")
 
         if ltp <= order.sl_price:
             order.active = False
