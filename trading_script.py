@@ -1,222 +1,266 @@
-import time, datetime, os, logging, pytz, random, warnings, xlwings as xw
-from dataclasses import dataclass
-from typing import Callable
-from Dhan_Tradehull_V2 import Tradehull
+import time, datetime, logging, os, traceback, warnings
+import pandas as pd, pytz, random, xlwings as xw
+from   typing import Callable
+from   Dhan_Tradehull_V2 import Tradehull
 
-dhan    = Tradehull('1100478465', xw.Book('C:/A4/dhan_at.xlsx').sheets[0]['A3'].value)
-LOGPATH = r"C:\A3\dhan_log.log"
+dhan    = Tradehull("1100478465", xw.Book("C:/A4/dhan_at.xlsx").sheets[0]["A2"].value)
+LOGPATH = r"C:\A2\dhan_log.log"
 os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
-logging.basicConfig(filename=LOGPATH, level=logging.INFO, format='%(message)s', force=True)
-warnings.filterwarnings('ignore')
+logging.basicConfig(filename=LOGPATH, level=logging.INFO, format="%(message)s", force=True)
+warnings.filterwarnings("ignore")
 
-CONF = {
-    'SETUP_TIME': datetime.time(9,35),       ##  datetime.datetime.now().time(),        datetime.time(9,35),
-    'STOPS_TIME': datetime.time(14,59),
-    'SQOFF_TIME': datetime.time(23,15),
-    'UNDERLYING': 'NIFTY',
-    'CE_PE_TYPE': 'BOTH',
-    'IOTM_COUNT': 3,
-    'ENTRY_LVLS': {
-        1: {'PRICE': 1.05,  'QTY': 1,   'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
-        2: {'PRICE': 0.55,  'QTY': 1,   'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
-        3: {'PRICE': 0.30,  'QTY': 5,   'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
-        4: {'PRICE': 0.165, 'QTY': 25,  'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12},
-        5: {'PRICE': 0.11,  'QTY': 125, 'SL': 0.12, 'TGT': 0.24, 'TRAIL': 0.12}}}
+INDIA_IST   = pytz.timezone("Asia/Kolkata")
+ALGO_START  = datetime.time(9,15)
+SQUARE_OFF  = datetime.time(15,15)
+# EXCHANGE, WATCHLIST = "NSE", ["FACT", "KALYANKJIL", "MRPL", "NLCINDIA", "PAYTM", "RVNL"]
+EXCHANGE, WATCHLIST = "MCX", ["CRUDEOILM JAN FUT"]
 
-CONF.update({
-    'EXCHANGE': 'BFO' if CONF['UNDERLYING'] == 'SENSEX' else 'NFO',
-    'LOT_SIZE': 20 if CONF['UNDERLYING'] == 'SENSEX' else 35 if CONF['UNDERLYING'] == 'BANKNIFTY' else 75})
+MANUAL_PDL = {
+    "CRUDEOILM JAN FUT"     : (5206,    5315),
+    "NATURALGASM JAN FUT"   : (302,     318),
+    "SILVERMIC FEB FUT"     : (248890,  261061)}
 
-INDIA_IST       = pytz.timezone("Asia/Kolkata")
-API_CALL        = 0.0
-API_GAP         = 2.5
-API_FAIL        = 0
-cepe_symbol     = []
-live_trades     = {}
-traded_levels   = {}        # 🔒 PERMANENT LOCK ENTERED ONCE — EXIT AGNOSTIC
-pending_level   = {}        # 🔴 indexed reservation lock
-entry_levels    = {}        # 🔴 CHANGE: frozen entry prices per symbol per level
+CAPITAL     = 2000
+MAX_FLIPS   = 5
+QTY_MULT    = 1.3
+API_CALL    = 0.0
+API_FAIL    = 0
+API_GAP     = 1.3
+TICK_SIZE   = 1.0 if EXCHANGE == "MCX" else 0.1
+ORD_PRODUCT = "MARGIN" if EXCHANGE == "MCX" else "MIS"
 
-@dataclass
-class Order:
-    symbol      : str
-    level       : int
-    qty         : int
-    entry_price : float
-    sl_price    : float
-    tgt_price   : float
-    trail_pct   : float
-    entry_id    : int
-    sl_id       : int
-    trail_start : bool = False
-    active      : bool = True
+orderbook   = []
+pdl_dict    = {}
+pdl_break   = {s: False for s in WATCHLIST}
+positions   = {s: {"qty": 0, "entry_price": 0, "sl_price": 0, "tgt_price": 0, "trail_activated": False} for s in WATCHLIST}
+flip_state  = {s: {"flips": 0, "side": None, "base_qty": None} for s in WATCHLIST}
 
-def ist() -> datetime.datetime:
-    return datetime.datetime.now(tz=INDIA_IST)
 
 def log(msg):
-    line = f"opct__{ist():%H:%M} | {msg}"
-    print(line); logging.info(line)
+    full = f"pdf__{datetime.datetime.now():%H:%M} | {msg}"
+    logging.info(full); print(full)
 
-def tick(price):
-    return round(round(price / 0.05) * 0.05, 2)
+
+def tick(price: float) -> float:
+    return float(round(price / TICK_SIZE) * TICK_SIZE)
+
 
 def api(func: Callable, *args, tries: int = 3, interval: float = 2.0, **kwargs):
     global API_CALL, API_FAIL
     for attempt in range(tries):
-        now     = time.monotonic()
-        delay   = API_GAP + (API_FAIL * 2)
+        now = time.monotonic()
+        delay = API_GAP + (API_FAIL * 2)
         elapsed = now - API_CALL
         if elapsed < delay: time.sleep(delay - elapsed)
         try:
-            result   = func(*args, **kwargs)
+            result = func(*args, **kwargs)
             API_CALL = time.monotonic()
             API_FAIL = 0
             return result
         except Exception:
             API_FAIL = min(API_FAIL + 1, 5)
-            backoff  = min(interval * (2 ** attempt), 10)
+            backoff = min(interval * (2 ** attempt), 10)
             time.sleep(backoff + random.uniform(0, 0.3))
     return None
 
+
 def get_ltp(symbols):
     res = api(dhan.get_ltp_data, symbols)
-    return res if isinstance(res, dict) else {}
+    ltp_map = {}
+    if isinstance(res, dict):
+        for s in symbols:
+            v = res.get(s)
+            if isinstance(v, dict): ltp_map[s] = v.get("ltp", 0)
+            elif isinstance(v, (int, float)): ltp_map[s] = float(v)
+            else: ltp_map[s] = 0
+    elif isinstance(res, (int, float)) and len(symbols) == 1: ltp_map[symbols[0]] = float(res)
+    return ltp_map
 
-def get_symbol():
-    strikes = api(dhan.ITM_Strike_Selection, CONF['UNDERLYING'], 0, CONF['IOTM_COUNT'])
-    if not strikes or len(strikes) < 2: return False
 
-    call_symbol = strikes[0].strip().upper()
-    put_symbol  = strikes[1].strip().upper()
+def get_pdl():
+    for symbol in WATCHLIST:
+        if symbol in pdl_dict: continue
+## manual PDHL --------------------------------------
+        if symbol in MANUAL_PDL:
+            pd_low, pd_high = MANUAL_PDL[symbol]
+            pdl_dict[symbol] = (tick(pd_high), tick(pd_low))
+            log(f"{symbol} | MANUAL_PDHL {pd_low}-{pd_high}")
+            continue
+## manual PDHL --------------------------------------
+        data = api(dhan.get_historical_data, symbol, EXCHANGE, "DAY")
+        if data is None or data.empty: log(f"HIST_DATA_FAILED {symbol}"); continue
 
-    if CONF['CE_PE_TYPE'] == 'CALL': symbols = [call_symbol]
-    elif CONF['CE_PE_TYPE'] == 'PUT': symbols = [put_symbol]
-    else: symbols = [call_symbol, put_symbol]
+        hiloc = data.iloc[-1]
+        pd_high = tick(hiloc["high"])
+        pd_low  = tick(hiloc["low"])
 
-    ltp_dict = get_ltp(symbols)
-    if not ltp_dict: return False
+        pdl_dict[symbol] = (pd_high, pd_low)
+        log(f"{symbol} | AUTO_PDHL {pd_low}-{pd_high}")
 
-    for sym in symbols:
-        live_trades[sym]    = []
-        traded_levels[sym]  = [False] * len(CONF['ENTRY_LVLS'])
-        pending_level[sym]  = [False] * len(CONF['ENTRY_LVLS'])
-        entry_levels[sym]   = {}                    # 🔴 CHANGE
 
-        base_ltp = ltp_dict[sym]
-        log(f"{sym} | {base_ltp:.2f}")
+def set_trade_params(symbol, entry_price):
+    pos = positions[symbol]
+    direction = "BUY" if pos["qty"] > 0 else "SELL"
+    if direction == "BUY":
+        pos["sl_price"] = tick(entry_price * 0.99)
+        pos["tgt_price"] = tick(entry_price * 1.02)
+    else:  # SELL
+        pos["sl_price"] = tick(entry_price * 1.01)
+        pos["tgt_price"] = tick(entry_price * 0.98)
+    pos["entry_price"] = entry_price
+    log(f"{symbol} | PARAMS | entry={entry_price} sl={pos['sl_price']} tgt={pos['tgt_price']}")
 
-        for lvl in CONF['ENTRY_LVLS']:
-            cfg = CONF['ENTRY_LVLS'][lvl]
-            entry_levels[sym][lvl] = tick(base_ltp * cfg['PRICE'])   # 🔴 CHANGE
-            sl  = tick(entry_levels[sym][lvl] * (1 - cfg['SL']))
-            tgt = tick(entry_levels[sym][lvl] * (1 + cfg['TGT']))
-            qty = cfg['QTY'] * CONF['LOT_SIZE']
-            log(f"L{lvl} | {qty}\t   {entry_levels[sym][lvl]} \t sl {sl}  \ttgt {tgt}")
 
-    cepe_symbol.extend(symbols)
-    return True
+def manage_active_trade(symbol, ltp):
+    pos = positions[symbol]
+    if pos["qty"] == 0: return
 
-def set_level(symbol, ltp):
-    for lvl in sorted(CONF['ENTRY_LVLS'], reverse=True):   # reverse scanning retained
-        entry = entry_levels[symbol][lvl]                  # 🔴 CHANGE
-        cfg   = CONF['ENTRY_LVLS'][lvl]
-        if (ltp <= entry and
-            not traded_levels[symbol][lvl - 1] and
-            not pending_level[symbol][lvl - 1]):
-            qty = cfg['QTY'] * CONF['LOT_SIZE']
-            return lvl, cfg, qty, entry
-    return None, None, None, None
+    direction = "BUY" if pos["qty"] > 0 else "SELL"
 
-def entry_order(symbol, qty, price):
-    oid = api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, price, 0, 'LIMIT', 'BUY', 'MIS')
-    if not oid: return None
+    # Check for SL hit
+    if (direction == "BUY" and ltp <= pos["sl_price"]) or \
+       (direction == "SELL" and ltp >= pos["sl_price"]):
+        log(f"{symbol} | SL_HIT | ltp={ltp} sl={pos['sl_price']}")
+        square_off(symbol)
+        return
 
-    status = api(dhan.get_order_status, oid)
-    if status != 'TRADED':
-        try: api(dhan.cancel_order, oid)
-        except Exception: pass
-        return None
-    return oid
+    # Check for TGT hit and activate trailing
+    if not pos["trail_activated"]:
+        if (direction == "BUY" and ltp >= pos["tgt_price"]) or \
+           (direction == "SELL" and ltp <= pos["tgt_price"]):
+            pos["trail_activated"] = True
+            log(f"{symbol} | TGT_HIT | TRAIL_ON | ltp={ltp} tgt={pos['tgt_price']}")
 
-def stop_order(symbol, qty, sl):
-    return api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, tick(sl * 0.91), sl, 'STOPLIMIT', 'SELL', 'MIS')
+    # Manage trailing SL
+    if pos["trail_activated"]:
+        if direction == "BUY":
+            new_sl = tick(ltp * (1 - 0.005))  # 0.5% trailing
+            if new_sl > pos["sl_price"]:
+                pos["sl_price"] = new_sl
+                log(f"{symbol} | TRAIL_SL | new_sl={new_sl}")
+        else:  # SELL
+            new_sl = tick(ltp * (1 + 0.005))  # 0.5% trailing
+            if new_sl < pos["sl_price"]:
+                pos["sl_price"] = new_sl
+                log(f"{symbol} | TRAIL_SL | new_sl={new_sl}")
 
-def stop_trailing(symbol, ltp):
-    for order in live_trades[symbol][:]:
-        if not order.active: continue
 
-        if not order.trail_start and ltp >= order.tgt_price:
-            order.trail_start = True
+def entry_order(symbol: str, direction: str, quantity: int, pd_high: float, pd_low: float, entry_price: float):
+    try:
+        if quantity <= 0: log(f"{symbol} | ENTRY_SKIPPED | qty<=0"); return None
+        if direction not in ("BUY", "SELL"): log(f"{symbol} | INVALID_DIRECTION | {direction}"); return None
 
-        if order.trail_start:
-            new_sl = tick(ltp * (1 - order.trail_pct))
-            if new_sl > order.sl_price:
-                api(dhan.cancel_order, order.sl_id)
-                order.sl_price = new_sl
-                order.sl_id = stop_order(symbol, order.qty, new_sl)
+        current_qty = positions[symbol].get("qty", 0)
+        target_qty = abs(quantity) if direction == "BUY" else -abs(quantity)
+        if current_qty == target_qty: return None
 
-        if ltp <= order.sl_price:
-            order.active = False
-            live_trades[symbol].remove(order)
-            log(f"EXIT | {symbol} | L{order.level}")
+        net_qty = target_qty - current_qty
+        order_direction = "BUY" if net_qty > 0 else "SELL"
+        order_qty = abs(net_qty)
 
-def main():
-    log(f"OPCT | {ist():%Y_%m_%d} | {CONF['SETUP_TIME']} hrs")
-    while ist().time() < CONF['SETUP_TIME']: time.sleep(180)
-    if not get_symbol(): return
-    while True:
+        # if order_direction == "BUY": limit_price = tick(pd_high * 1.01)
+        # else: limit_price = tick(pd_low * 0.99)
+        limit_price = tick(pd_high * 1.01) if order_direction == "BUY" else tick(pd_low * 0.99)
+        order_id = api(dhan.order_placement, symbol, EXCHANGE, order_qty, limit_price, 0, "LIMIT", order_direction, ORD_PRODUCT)
+        if not order_id: log(f"{symbol} | ORDER_FAIL | {order_direction} | qty {order_qty}"); return None
+
+        positions[symbol]["qty"] = target_qty
+        set_trade_params(symbol, entry_price)
+        orderbook.append(order_id)
+        log(f"{symbol} | {order_direction} | {order_qty} | pos={target_qty} | oid={order_id}")
+        return order_id
+    except Exception: log(f"{symbol} | ORDER_ERR | {traceback.format_exc()}"); return None
+
+
+def square_off(symbol: str):
+    try:
+        current_qty = positions[symbol].get("qty", 0)
+        if current_qty == 0: return
+        direction = "SELL" if current_qty > 0 else "BUY"
+        qty = abs(current_qty)
+        log(f"{symbol} | SQ_OFF | qty={qty}")
+
+        order_id = api(dhan.order_placement, symbol, EXCHANGE, qty, 0, 0, "MARKET", direction, ORD_PRODUCT)
+        if not order_id: log(f"{symbol} | SQ_OFF_FAIL"); return
+
+        positions[symbol] = {"qty": 0, "entry_price": 0, "sl_price": 0, "tgt_price": 0, "trail_activated": False}
+        pdl_break[symbol] = False
+        flip_state[symbol] = {"flips": 0, "side": None, "base_qty": None}
+        log(f"{symbol} | SQ_OFF_OK | pos=0")
+    except Exception: log(f"{symbol} | SQ_OFF_ERR | {traceback.format_exc()}")
+
+
+def flip_position(symbol, ltp, pd_high, pd_low, base_qty):
+    state = flip_state[symbol]
+    if ltp > pd_high: desired  = "SELL"
+    elif ltp < pd_low: desired = "BUY"
+    else: return
+
+    if desired == state["side"]: return
+    if state["flips"] >= MAX_FLIPS:
+        square_off(symbol)
+        return
+
+    if state["base_qty"] is None: state["base_qty"] = base_qty
+    new_flip = state["flips"] + 1
+    # new_qty  = int(state["base_qty"] * (QTY_MULT ** new_flip))            ## Instant martingale
+    new_qty  = int(state["base_qty"] * (QTY_MULT ** (new_flip - 1)))        ## Delayed martingale
+
+    order_id = entry_order(symbol, desired, new_qty, pd_high, pd_low, ltp)
+    if not order_id: return
+
+    state["flips"]  = new_flip
+    state["side"]   = desired
+    log(f"{symbol} | FLIP | qty {new_qty}")
+
+
+def market_analysis():
+    if datetime.datetime.now(INDIA_IST).time() < ALGO_START: return
+    get_pdl()
+    ltp_map = get_ltp(WATCHLIST)
+    if not ltp_map: log("LTP_FAIL"); return
+
+    for symbol in WATCHLIST:
         try:
-            now = ist().time()
-            if now > CONF['SQOFF_TIME']: api(dhan.cancel_all_orders); break
+            if symbol not in pdl_dict: continue
+            pd_high, pd_low = pdl_dict[symbol]
 
-            ltp_data = get_ltp(cepe_symbol)
-            if not ltp_data: time.sleep(2); continue
+            ltp = tick(ltp_map.get(symbol, 0))
+            if ltp <= 0: continue
 
-            for symbol in cepe_symbol:
-                if symbol not in ltp_data: continue
+            if positions[symbol]["qty"] != 0:
+                manage_active_trade(symbol, ltp)
+                if positions[symbol]["qty"] == 0: continue # Position might have been squared off
 
-                ltp = ltp_data.get(symbol)
-                if not ltp: continue
-                stop_trailing(symbol, ltp)
+            qty = max(1, int(CAPITAL / ltp))
 
-                if CONF['SETUP_TIME'] <= now <= CONF['STOPS_TIME']:
-                    lvl, cfg, qty, entry_price = set_level(symbol, ltp)
-                    if not lvl: continue
+            if not pdl_break[symbol]:
+                if ltp > pd_high:
+                    order_id = entry_order(symbol, "SELL", qty, pd_high, pd_low, ltp)
+                    if not order_id: continue
+                    pdl_break[symbol] = True
+                    flip_state[symbol] = {"flips": 0, "side": "BUY", "base_qty": qty}
+                    continue
 
-                    if traded_levels[symbol][lvl - 1]: continue
-                    if pending_level[symbol][lvl - 1]: continue
-                    pending_level[symbol][lvl - 1] = True
+                if ltp < pd_low:
+                    order_id = entry_order(symbol, "BUY", qty, pd_high, pd_low, ltp)
+                    if not order_id: continue
+                    pdl_break[symbol] = True
+                    flip_state[symbol] = {"flips": 0, "side": "SELL", "base_qty": qty}
+                    continue
+            else: flip_position(symbol, ltp, pd_high, pd_low, flip_state[symbol]["base_qty"])
+        except Exception: log(f"{symbol} | ANALYSIS_ERR | {traceback.format_exc()}")
 
-                    entry_id = entry_order(symbol, qty, entry_price)
-                    if not entry_id:
-                        pending_level[symbol][lvl - 1] = False
-                        continue
+if __name__ == "__main__":
+    log(f"FLIP | {datetime.datetime.now():%Y_%m_%d} | {ALGO_START} hrs")
+    while True:
+        now = datetime.datetime.now(INDIA_IST).time()
+        if now < ALGO_START: time.sleep(60); continue
+        if now > SQUARE_OFF:
+            for s in WATCHLIST: square_off(s)
+            break
 
-                    traded_levels[symbol][lvl - 1] = True # 🔒 **PERMANENT LOCK SET ON SUCCESSFUL ENTRY**
-
-                    sl  = tick(entry_price * (1 - cfg['SL']))
-                    tgt = tick(entry_price * (1 + cfg['TGT']))
-                    sl_id = stop_order(symbol, qty, sl)
-
-                    if not sl_id:
-                        api(dhan.order_placement, symbol, CONF['EXCHANGE'], qty, 0, 0, 'MARKET', 'SELL', 'MIS')
-                        pending_level[symbol][lvl - 1] = False
-                        continue
-                    pending_level[symbol][lvl - 1] = False
-                    live_trades[symbol].append(Order(
-                            symbol      =symbol,
-                            level       =lvl,
-                            qty         =qty,
-                            entry_price =entry_price,
-                            sl_price    =sl,
-                            tgt_price   =tgt,
-                            trail_pct   =cfg['TRAIL'],
-                            entry_id    =entry_id,
-                            sl_id       =sl_id))
-
-                    log(f"ENTRY | {symbol} | L{lvl} | {entry_price}")
-            time.sleep(1)
-        except Exception as e: log(f"MAIN_LOOP_ERROR | {e}"); time.sleep(2)
-
-if __name__ == "__main__": main()
+        start = time.monotonic()
+        market_analysis()
+        elapsed = time.monotonic() - start
+        time.sleep(max(0.0, len(WATCHLIST) - elapsed))
