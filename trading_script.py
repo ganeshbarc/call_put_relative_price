@@ -228,6 +228,8 @@ def main():
                     lvl, cfg, qty, entry_price = set_level(symbol, ltp)
                     if not lvl: continue
 
+                    # LOGIC: Using [lvl - 1] to correctly map the 1-based levels from the
+                    # CONF dictionary (e.g., 1, 2, 3) to the 0-based list indices.
                     if traded_levels[symbol][lvl - 1]: continue
                     if pending_level[symbol][lvl - 1]: continue
                     pending_level[symbol][lvl - 1] = True
